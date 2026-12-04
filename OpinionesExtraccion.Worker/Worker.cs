@@ -7,13 +7,6 @@ using OpinionesExtraccion.Data.Transformers;
 
 namespace OpinionesExtraccion.Worker;
 
-/// <summary>
-/// Worker principal del proceso ETL.
-/// Fase E (Extracción): lee las tres fuentes en paralelo.
-/// Fase T (Transformación): convierte cada registro al modelo del DW.
-/// Fase L (Carga): llama a los stored procedures del DW mediante ADO.NET.
-/// Al finalizar muestra un resumen con procesados, insertados, duplicados y rechazados.
-/// </summary>
 public sealed class Worker : BackgroundService
 {
     private readonly ILogger<Worker> _logger;
@@ -48,19 +41,31 @@ public sealed class Worker : BackgroundService
 
         try
         {
-            _logger.LogInformation("=========================================================");
-            _logger.LogInformation("  INICIO DEL PROCESO ETL - Sistema Opiniones de Clientes");
-            _logger.LogInformation("=========================================================");
+            _logger.LogInformation("=================================================================");
+            _logger.LogInformation("  INICIO DEL PROCESO ETL - DIMENSIONES Y FACT TABLE (TVP/MERGE)");
+            _logger.LogInformation("=================================================================");
 
-            // Ejecutar las tres fuentes en paralelo (Extracción + Transformación + Carga)
             var results = await Task.WhenAll(
-                ExtractTransformLoadSurveysAsync(stoppingToken),
-                ExtractTransformLoadWebReviewsAsync(stoppingToken),
-                ExtractTransformLoadSocialCommentsAsync(stoppingToken));
+                ProcessSourceAsync(
+                    "CSV (Encuestas)",
+                    "surveys-csv.json",
+                    () => _surveyCsvRepository.GetSurveysAsync(stoppingToken),
+                    SurveyTransformer.TransformAll,
+                    stoppingToken),
+                ProcessSourceAsync(
+                    "BD (Reseñas web)",
+                    "webreviews-db.json",
+                    () => _webReviewRepository.GetWebReviewsAsync(stoppingToken),
+                    WebReviewTransformer.TransformAll,
+                    stoppingToken),
+                ProcessSourceAsync(
+                    "API (Redes sociales)",
+                    "socialcomments-api.json",
+                    () => _socialCommentApiRepository.GetSocialCommentsAsync(stoppingToken),
+                    SocialCommentTransformer.TransformAll,
+                    stoppingToken));
 
             totalStopwatch.Stop();
-
-            // Resumen final
             LogResumen(results, totalStopwatch.ElapsedMilliseconds);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -79,141 +84,66 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // ================================================================
-    // FUENTE 1 — CSV (Encuestas internas)
-    // ================================================================
-    private async Task<EtlLoadResult> ExtractTransformLoadSurveysAsync(CancellationToken cancellationToken)
+    private async Task<EtlLoadResult> ProcessSourceAsync<TSource>(
+        string fuente,
+        string tempJsonName,
+        Func<Task<IReadOnlyList<TSource>>> extractAsync,
+        Func<IEnumerable<TSource>, IEnumerable<OpinionDwRecord>> transformAll,
+        CancellationToken cancellationToken)
     {
-        var result = new EtlLoadResult { Fuente = "CSV (Encuestas)" };
+        var result = new EtlLoadResult { Fuente = fuente };
         var stopwatch = Stopwatch.StartNew();
 
-        _logger.LogInformation("[CSV] Iniciando extracción de encuestas.");
+        _logger.LogInformation("[{Fuente}] Iniciando extracción.", fuente);
+        var rawRecords = await extractAsync();
+        await _temporaryFileRepository.SaveJsonAsync(tempJsonName, rawRecords, cancellationToken);
+        result.Procesados = rawRecords.Count;
+        _logger.LogInformation("[{Fuente}] Extraídos: {Count}", fuente, rawRecords.Count);
 
-        // E — Extraer
-        var surveys = await _surveyCsvRepository.GetSurveysAsync(cancellationToken);
-        await _temporaryFileRepository.SaveJsonAsync("surveys-csv.json", surveys, cancellationToken);
-        result.Procesados = surveys.Count;
-        _logger.LogInformation("[CSV] Encuestas extraídas: {Count}", surveys.Count);
+        var transformed = transformAll(rawRecords).ToList();
+        int rejectedOnTransform = rawRecords.Count - transformed.Count;
 
-        // T — Transformar
-        var records = SurveyTransformer.TransformAll(surveys).ToList();
-        int rechazadosTransform = surveys.Count - records.Count;
+        var batchResult = await _opinionDwRepository.LoadOpinionsBatchAsync(transformed, cancellationToken);
 
-        // L — Cargar vía stored procedures (ADO.NET)
-        foreach (var record in records)
-        {
-            int res = await _opinionDwRepository.LoadOpinionAsync(record, cancellationToken);
-            if (res == 1)       result.Insertados++;
-            else if (res == 0)  result.Duplicados++;
-            else                result.Rechazados++;
-        }
+        result.Insertados = batchResult.InsertedRows;
+        result.Actualizados = batchResult.UpdatedRows;
+        result.Omitidos = batchResult.SkippedRows;
+        result.Rechazados = rejectedOnTransform + batchResult.RejectedRows;
+        result.ElapsedMs = stopwatch.ElapsedMilliseconds;
 
-        result.Rechazados += rechazadosTransform;
-        result.ElapsedMs   = stopwatch.ElapsedMilliseconds;
+        _logger.LogInformation(
+            "[{Fuente}] Carga TVP completada en {Ms} ms (Ins: {Ins}, Act: {Act}, Omitidos: {Omit}).",
+            fuente, result.ElapsedMs, result.Insertados, result.Actualizados, result.Omitidos);
 
-        _logger.LogInformation("[CSV] Carga finalizada en {Ms} ms.", result.ElapsedMs);
         return result;
     }
 
-    // ================================================================
-    // FUENTE 2 — Base de datos relacional (Reseñas web)
-    // ================================================================
-    private async Task<EtlLoadResult> ExtractTransformLoadWebReviewsAsync(CancellationToken cancellationToken)
-    {
-        var result = new EtlLoadResult { Fuente = "BD (Reseñas web)" };
-        var stopwatch = Stopwatch.StartNew();
-
-        _logger.LogInformation("[BD] Iniciando extracción de reseñas web.");
-
-        // E — Extraer
-        var reviews = await _webReviewRepository.GetWebReviewsAsync(cancellationToken);
-        await _temporaryFileRepository.SaveJsonAsync("webreviews-db.json", reviews, cancellationToken);
-        result.Procesados = reviews.Count;
-        _logger.LogInformation("[BD] Reseñas web extraídas: {Count}", reviews.Count);
-
-        // T — Transformar
-        var records = WebReviewTransformer.TransformAll(reviews).ToList();
-        int rechazadosTransform = reviews.Count - records.Count;
-
-        // L — Cargar vía stored procedures (ADO.NET)
-        foreach (var record in records)
-        {
-            int res = await _opinionDwRepository.LoadOpinionAsync(record, cancellationToken);
-            if (res == 1)       result.Insertados++;
-            else if (res == 0)  result.Duplicados++;
-            else                result.Rechazados++;
-        }
-
-        result.Rechazados += rechazadosTransform;
-        result.ElapsedMs   = stopwatch.ElapsedMilliseconds;
-
-        _logger.LogInformation("[BD] Carga finalizada en {Ms} ms.", result.ElapsedMs);
-        return result;
-    }
-
-    // ================================================================
-    // FUENTE 3 — API REST (Comentarios de redes sociales)
-    // ================================================================
-    private async Task<EtlLoadResult> ExtractTransformLoadSocialCommentsAsync(CancellationToken cancellationToken)
-    {
-        var result = new EtlLoadResult { Fuente = "API (Redes sociales)" };
-        var stopwatch = Stopwatch.StartNew();
-
-        _logger.LogInformation("[API] Iniciando extracción de comentarios sociales.");
-
-        // E — Extraer
-        var comments = await _socialCommentApiRepository.GetSocialCommentsAsync(cancellationToken);
-        await _temporaryFileRepository.SaveJsonAsync("socialcomments-api.json", comments, cancellationToken);
-        result.Procesados = comments.Count;
-        _logger.LogInformation("[API] Comentarios extraídos: {Count}", comments.Count);
-
-        // T — Transformar
-        var records = SocialCommentTransformer.TransformAll(comments).ToList();
-        int rechazadosTransform = comments.Count - records.Count;
-
-        // L — Cargar vía stored procedures (ADO.NET)
-        foreach (var record in records)
-        {
-            int res = await _opinionDwRepository.LoadOpinionAsync(record, cancellationToken);
-            if (res == 1)       result.Insertados++;
-            else if (res == 0)  result.Duplicados++;
-            else                result.Rechazados++;
-        }
-
-        result.Rechazados += rechazadosTransform;
-        result.ElapsedMs   = stopwatch.ElapsedMilliseconds;
-
-        _logger.LogInformation("[API] Carga finalizada en {Ms} ms.", result.ElapsedMs);
-        return result;
-    }
-
-    // ================================================================
-    // Resumen final del proceso ETL
-    // ================================================================
     private void LogResumen(EtlLoadResult[] results, long totalMs)
     {
-        int totalProcesados = 0, totalInsertados = 0, totalDuplicados = 0, totalRechazados = 0;
+        int totalProc = 0, totalIns = 0, totalAct = 0, totalOmit = 0, totalRech = 0;
 
-        _logger.LogInformation("=========================================================");
-        _logger.LogInformation("  RESUMEN DEL PROCESO ETL");
-        _logger.LogInformation("=========================================================");
-        _logger.LogInformation("{Fuente,-25} {Proc,10} {Ins,10} {Dup,10} {Rech,10} {Ms,10}",
-            "Fuente", "Procesados", "Insertados", "Duplicados", "Rechazados", "Tiempo(ms)");
-        _logger.LogInformation(new string('-', 80));
+        _logger.LogInformation("==========================================================================================");
+        _logger.LogInformation("  RESUMEN DEL PROCESO ETL (DIMENSIONES + FACT TABLE)");
+        _logger.LogInformation("==========================================================================================");
+        _logger.LogInformation("{Fuente,-22} {Proc,10} {Ins,10} {Act,12} {Omit,10} {Rech,10} {Ms,10}",
+            "Fuente", "Procesados", "Insertados", "Actualizados", "Omitidos", "Rechazados", "Tiempo(ms)");
+        _logger.LogInformation(new string('-', 90));
 
         foreach (var r in results)
         {
-            _logger.LogInformation("{Fuente,-25} {Proc,10} {Ins,10} {Dup,10} {Rech,10} {Ms,10}",
-                r.Fuente, r.Procesados, r.Insertados, r.Duplicados, r.Rechazados, r.ElapsedMs);
-            totalProcesados  += r.Procesados;
-            totalInsertados  += r.Insertados;
-            totalDuplicados  += r.Duplicados;
-            totalRechazados  += r.Rechazados;
+            _logger.LogInformation("{Fuente,-22} {Proc,10} {Ins,10} {Act,12} {Omit,10} {Rech,10} {Ms,10}",
+                r.Fuente, r.Procesados, r.Insertados, r.Actualizados, r.Omitidos, r.Rechazados, r.ElapsedMs);
+
+            totalProc += r.Procesados;
+            totalIns += r.Insertados;
+            totalAct += r.Actualizados;
+            totalOmit += r.Omitidos;
+            totalRech += r.Rechazados;
         }
 
-        _logger.LogInformation(new string('-', 80));
-        _logger.LogInformation("{Fuente,-25} {Proc,10} {Ins,10} {Dup,10} {Rech,10} {Ms,10}",
-            "TOTAL", totalProcesados, totalInsertados, totalDuplicados, totalRechazados, totalMs);
-        _logger.LogInformation("=========================================================");
+        _logger.LogInformation(new string('-', 90));
+        _logger.LogInformation("{Fuente,-22} {Proc,10} {Ins,10} {Act,12} {Omit,10} {Rech,10} {Ms,10}",
+            "TOTAL", totalProc, totalIns, totalAct, totalOmit, totalRech, totalMs);
+        _logger.LogInformation("==========================================================================================");
     }
 }
