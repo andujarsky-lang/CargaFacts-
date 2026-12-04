@@ -214,7 +214,7 @@ BEGIN
 END;
 GO
 
--- 4. Consultas de verificación y prueba de índice (Plan de Ejecución)
+-- 4. Consultas de verificación y prueba de índice
 /*
 SELECT 'dim.Cliente' AS Tabla, COUNT(*) AS Registros FROM dim.Cliente
 UNION ALL SELECT 'dim.Producto', COUNT(*) FROM dim.Producto
@@ -225,7 +225,7 @@ UNION ALL SELECT 'fact.Opinion', COUNT(*) FROM fact.Opinion;
 
 SELECT TOP 15 * FROM fact.Opinion ORDER BY OpinionKey;
 
--- Consulta para comprobar el uso del índice IX_fact_Opinion_Dimensiones (activar Plan de Ejecución en SSMS)
+-- Consulta para comprobar el uso del índice IX_fact_Opinion_Dimensiones
 SELECT FechaKey, ProductoKey, FuenteKey, AVG(CAST(PuntajeSatisfaccion AS DECIMAL(10,2))) AS Promedio
 FROM fact.Opinion
 WHERE FechaKey BETWEEN 20250101 AND 20251231
